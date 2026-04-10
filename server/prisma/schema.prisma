@@ -1,0 +1,249 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlserver"
+  url      = env("DATABASE_URL")
+}
+
+// VehicleType values: "MOTORCYCLE" | "CAR"
+
+model User {
+  id          String   @id @default(uuid())
+  deviceId    String?  @unique @map("device_id")
+  name        String
+  email       String?  @unique
+  phone       String?
+  password    String?
+  avatarUrl   String?  @map("avatar_url")
+  vehicleType        String   @default("MOTORCYCLE") @map("vehicle_type")
+  plate              String?
+  fuelConsumptionKml Float?   @map("fuel_consumption_kml")
+  fuelPricePerLiter  Float?   @map("fuel_price_per_liter")
+  homeLat            Float?   @map("home_lat")
+  homeLng            Float?   @map("home_lng")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  motorcycles      Motorcycle[]
+  refreshTokens    RefreshToken[]
+  routes           Route[]
+  ownedCircles     Circle[]          @relation("OwnedCircles")
+  circleMembers    CircleMember[]
+  locationHistory  LocationHistory[]
+  createdGeofences Geofence[]        @relation("CreatedGeofences")
+  pushTokens       PushToken[]
+  mapAlerts        MapAlert[]
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  userId    String   @map("user_id")
+  expiresAt DateTime @map("expires_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Covers: deleteMany({ where: { token, userId } }) on logout
+  // and future cleanup jobs that expire tokens per user
+  @@index([userId, expiresAt], map: "idx_refresh_tokens_user_expires")
+  @@map("refresh_tokens")
+}
+
+model Motorcycle {
+  id        String   @id @default(uuid())
+  brand     String
+  model     String
+  year      Int
+  plate     String   @unique
+  userId    String   @map("user_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  maintenances Maintenance[]
+
+  // Covers: findMany({ where: { userId }, orderBy: { createdAt: 'desc' } })
+  @@index([userId, createdAt(sort: Desc)], map: "idx_motorcycles_user_created")
+  @@map("motorcycles")
+}
+
+model Maintenance {
+  id           String   @id @default(uuid())
+  motorcycleId String   @map("motorcycle_id")
+  description  String
+  mileage      Int
+  cost         Float?
+  date         DateTime
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  motorcycle Motorcycle @relation(fields: [motorcycleId], references: [id], onDelete: Cascade)
+
+  // Covers: findMany({ where: { motorcycleId }, orderBy: { date: 'desc' } })
+  // Also used by eager-load inside GET /motorcycles/:id (include: { maintenances })
+  @@index([motorcycleId, date(sort: Desc)], map: "idx_maintenances_moto_date")
+  @@map("maintenances")
+}
+
+model Route {
+  id         String    @id @default(uuid())
+  userId     String    @map("user_id")
+  startedAt  DateTime  @map("started_at")
+  endedAt    DateTime? @map("ended_at")
+  distanceKm Float?    @map("distance_km")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user   User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  points RoutePoint[]
+
+  // Covers: findMany({ where: { userId, endedAt: { not: null } }, orderBy: { startedAt: 'desc' } })
+  // userId seek → endedAt filter (NULLs physically last with Desc) → startedAt sort
+  @@index([userId, startedAt(sort: Desc)], map: "idx_routes_user_started")
+  @@map("routes")
+}
+
+model RoutePoint {
+  id        String   @id @default(uuid())
+  routeId   String   @map("route_id")
+  lat       Float
+  lng       Float
+  heading   Float?
+  speed     Float?
+  altitude  Float?
+  timestamp DateTime
+
+  route Route @relation(fields: [routeId], references: [id], onDelete: Cascade)
+
+  @@index([routeId, timestamp])
+  @@map("route_points")
+}
+
+// ─── Circles (pairing / Life360-like groups) ──────────────────────────────────
+
+model Circle {
+  id         String   @id @default(uuid())
+  name       String
+  inviteCode String   @unique @map("invite_code") @db.NVarChar(6)
+  ownerId    String   @map("owner_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  owner     User           @relation("OwnedCircles", fields: [ownerId], references: [id])
+  members   CircleMember[]
+  geofences Geofence[]
+
+  // Covers: findMany({ where: { ownerId } }) in GET /circles and getUserCircleIds()
+  @@index([ownerId], map: "idx_circles_owner")
+  @@map("circles")
+}
+
+model CircleMember {
+  id       String   @id @default(uuid())
+  circleId String   @map("circle_id")
+  userId   String   @map("user_id")
+  joinedAt DateTime @default(now()) @map("joined_at")
+
+  circle Circle @relation(fields: [circleId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  // @@unique([circleId, userId]) already covers (circleId, userId) lookups.
+  // The extra index below covers userId-leading queries: getUserCircleIds(),
+  // findMany({ where: { userId } }) — the unique constraint (circleId, userId)
+  // is NOT efficient for userId-only seeks in SQL Server.
+  @@unique([circleId, userId])
+  @@index([userId], map: "idx_circle_members_user")
+  @@map("circle_members")
+}
+
+model LocationHistory {
+  id        String   @id @default(uuid())
+  userId    String   @map("user_id")
+  lat       Float
+  lng       Float
+  heading   Float?
+  speed     Float?
+  timestamp DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, timestamp])
+  @@map("location_history")
+}
+
+model Geofence {
+  id          String   @id @default(uuid())
+  circleId    String   @map("circle_id")
+  name        String
+  lat         Float
+  lng         Float
+  radiusM     Float    @map("radius_m")
+  createdById String   @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  circle    Circle @relation(fields: [circleId], references: [id], onDelete: Cascade)
+  createdBy User   @relation("CreatedGeofences", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  // Covers: findMany({ where: { circleId } }) and findMany({ where: { circleId: { in: [...] } } })
+  // Called on every location:update event via getCircleGeofences()
+  @@index([circleId], map: "idx_geofences_circle")
+  @@map("geofences")
+}
+
+model TollBooth {
+  id                  String   @id @default(uuid())
+  slug                String   @unique              // stable key used by scraper for upsert
+  name                String
+  highway             String?
+  concessionaire      String?
+  state               String   @default("PE")
+  lat                 Float?
+  lng                 Float?
+  priceCar            Float    @map("price_car")
+  priceMoto           Float    @map("price_moto")
+  priceCarWeekend     Float?   @map("price_car_weekend")
+  priceMotoWeekend    Float?   @map("price_moto_weekend")
+  sourceUrl           String?  @map("source_url")
+  lastUpdated         DateTime @default(now()) @map("last_updated")
+  createdAt           DateTime @default(now()) @map("created_at")
+
+  @@index([state], map: "idx_toll_booths_state")
+  @@map("toll_booths")
+}
+
+// ─── Map Alerts (Waze-style user reports) ─────────────────────────────────────
+
+model MapAlert {
+  id           String   @id @default(uuid())
+  // 'traffic'|'police'|'accident'|'hazard'|'fuel_price'|'chat'|'map_error'|'place'|'sos'|'road_closed'
+  type         String
+  lat          Float
+  lng          Float
+  userId       String   @map("user_id")
+  reporterName String   @map("reporter_name")
+  expiresAt    DateTime @map("expires_at")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Covers: findMany({ where: { expiresAt: { gt: now } } })
+  @@index([expiresAt], map: "idx_map_alerts_expires")
+  @@map("map_alerts")
+}
+
+model PushToken {
+  id        String   @id @default(uuid())
+  userId    String   @map("user_id")
+  token     String   @unique
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Covers: findMany({ where: { userId } }) inside sendPushToCircleMembers()
+  // Called on every geofence enter/exit event
+  @@index([userId], map: "idx_push_tokens_user")
+  @@map("push_tokens")
+}

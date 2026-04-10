@@ -1,0 +1,19 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "name": "Zona Norte - Área de Risco" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [-34.9180, -8.0400],
+          [-34.9050, -8.0400],
+          [-34.9050, -8.0520],
+          [-34.9180, -8.0520],
+          [-34.9180, -8.0400]
+        ]]
+      }
+    }
+  ]
+}
