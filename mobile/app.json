@@ -69,6 +69,12 @@
         }
       ]
     ],
-    "scheme": "mototrack"
+    "scheme": "mototrack",
+    "owner": "37373savi",
+    "extra": {
+      "eas": {
+        "projectId": "bf96e37e-81fd-4da2-8149-719fdbd9e210"
+      }
+    }
   }
 }
