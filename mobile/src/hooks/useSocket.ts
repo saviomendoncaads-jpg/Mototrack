@@ -2,7 +2,9 @@ import { useEffect } from 'react'
 import { io, Socket } from 'socket.io-client'
 import { useAuthStore } from '../store/auth.store'
 
-const BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? ''
+// Socket usa servidor dedicado (Railway) que suporta WebSocket persistente.
+// Fallback para EXPO_PUBLIC_API_URL para rodar local sem configuração extra.
+const BASE_URL = process.env.EXPO_PUBLIC_SOCKET_URL ?? process.env.EXPO_PUBLIC_API_URL ?? ''
 
 // Module-level singleton — one socket for the entire app lifetime.
 let socket: Socket | null = null
