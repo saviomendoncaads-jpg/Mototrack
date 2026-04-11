@@ -1,11 +1,13 @@
 import * as Location from 'expo-location'
 import { router, Stack, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import * as SecureStore from 'expo-secure-store'
+import * as TaskManager from 'expo-task-manager'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
   Animated,
+  AppState,
   FlatList,
   KeyboardAvoidingView,
   Platform,
@@ -30,6 +32,61 @@ import ManeuverIcon, { stepToManeuverType } from '../../src/components/ManeuverI
 import RouteSelectionSheet from '../../src/components/RouteSelectionSheet'
 import AlertReportSheet, { AlertType } from '../../src/components/AlertReportSheet'
 import { checkRiskAreas } from '../../src/utils/riskArea'
+
+// ─── Background location task ──────────────────────────────────────────────────
+// Runs even when the app is minimised; keeps GPS alive during navigation.
+// Cannot call React setState — stores the latest fix in a module-level variable
+// that the component reads via AppState 'active' events.
+
+const BG_NAV_TASK = 'mototrack-bg-nav'
+
+interface BgLocFix {
+  lat: number; lng: number
+  speed?: number; heading?: number
+  ts: number
+}
+
+let _bgNavLoc: BgLocFix | null = null
+
+if (!TaskManager.isTaskDefined(BG_NAV_TASK)) {
+  TaskManager.defineTask(BG_NAV_TASK, async ({ data, error }: { data: { locations: Location.LocationObject[] } | null; error: TaskManager.TaskManagerError | null }) => {
+    if (error || !data?.locations?.length) return
+    const loc = data.locations[data.locations.length - 1]
+    _bgNavLoc = {
+      lat: loc.coords.latitude,
+      lng: loc.coords.longitude,
+      speed: loc.coords.speed ?? undefined,
+      heading: (loc.coords.heading != null && loc.coords.heading >= 0) ? loc.coords.heading : undefined,
+      ts: loc.timestamp,
+    }
+  })
+}
+
+// ─── Fetch with retry ──────────────────────────────────────────────────────────
+// Wraps fetch() with exponential back-off on transient errors (5xx, 429, network).
+// maxRetries = 2 means up to 3 total attempts.
+
+async function fetchWithRetry(
+  url: string,
+  options: RequestInit,
+  maxRetries = 2,
+): Promise<Response> {
+  let lastErr: unknown
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const r = await fetch(url, options)
+      if ((r.status === 429 || r.status >= 500) && attempt < maxRetries) {
+        await new Promise(res => setTimeout(res, (attempt + 1) * 1200))
+        continue
+      }
+      return r
+    } catch (e) {
+      lastErr = e
+      if (attempt < maxRetries) await new Promise(res => setTimeout(res, (attempt + 1) * 1200))
+    }
+  }
+  throw lastErr
+}
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -118,9 +175,16 @@ interface RoadsideTollInfo {
 
 const RECENT_KEY = 'nav_recent_v1'
 const OFF_ROUTE_M = 80
-const STEP_ADVANCE_M = 30
 const ARRIVE_THRESHOLD_M = 50
 const RADAR_ALERT_M = 400   // start alerting when within 400 m of a speed camera
+
+/** Dynamic step-advance threshold: faster speed → larger look-ahead window. */
+function stepAdvanceM(speedKmh: number): number {
+  if (speedKmh > 90) return 70
+  if (speedKmh > 60) return 50
+  if (speedKmh > 30) return 35
+  return 20
+}
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -369,9 +433,9 @@ async function fetchValhallaRoute(
   console.log('[Valhalla] POST /route | profile:', profile, '| alternates:', numAlternates)
   let r: Response
   try {
-    r = await fetch('https://valhalla1.openstreetmap.de/route', {
+    r = await fetchWithRetry('https://valhalla1.openstreetmap.de/route', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'MotoTrack/1.0' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'MotoTrack/1.0 (dev.mototrack.app)' },
       body,
       signal,
     })
@@ -450,9 +514,9 @@ async function fetchAllRoutes(
   let data: ValhallaResponse
   try {
     console.log('[Valhalla] POST /route — alternates:2, costing:', costing)
-    const r = await fetch('https://valhalla1.openstreetmap.de/route', {
+    const r = await fetchWithRetry('https://valhalla1.openstreetmap.de/route', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'MotoTrack/1.0' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'MotoTrack/1.0 (dev.mototrack.app)' },
       body,
       signal: ctrl.signal,
     })
@@ -521,9 +585,9 @@ async function fetchRadars(coords: [number, number][]): Promise<RadarPoint[]> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), 30000)
   try {
-    const r = await fetch('https://overpass-api.de/api/interpreter', {
+    const r = await fetchWithRetry('https://overpass-api.de/api/interpreter', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'MotoTrack/1.0 (dev.mototrack.app)' },
       body: `data=${encodeURIComponent(query)}`,
       signal: ctrl.signal,
     })
@@ -1087,6 +1151,9 @@ export default function NavigateScreen() {
   const startTimeRef = useRef<number | null>(null)
   const lastEtaUpdateRef = useRef<number>(0)
   const followMapRef = useRef(true)
+  // Caches the last valid GPS heading so the map keeps rotating even when
+  // heading becomes null (stationary, low speed, or GPS hiccup).
+  const lastValidHeadingRef = useRef<number | null>(null)
   const previewSheetH = useRef(0)
   const navStateRef = useRef<NavState>('search')
   const paramsHandled = useRef(false)
@@ -1104,6 +1171,10 @@ export default function NavigateScreen() {
     if (navState === 'search') mapLoaded.current = false
   }, [navState])
 
+  const inject = useCallback((js: string) => {
+    if (mapLoaded.current) webViewRef.current?.injectJavaScript(js + ';true;')
+  }, [])
+
   // ── Socket: alertas de outros usuários ───────────────────────────────────────
   useEffect(() => {
     const socket = getSocket()
@@ -1114,10 +1185,6 @@ export default function NavigateScreen() {
     socket.on('alert:new', handler)
     return () => { socket.off('alert:new', handler) }
   }, [inject])
-
-  const inject = useCallback((js: string) => {
-    if (mapLoaded.current) webViewRef.current?.injectJavaScript(js + ';true;')
-  }, [])
 
   // Auto-start from params (e.g., from main map screen)
   useEffect(() => {
@@ -1150,7 +1217,13 @@ export default function NavigateScreen() {
           { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 2000, distanceInterval: 5 },
           (loc) => {
             if (!active) return
-            setCurrentLoc({ lat: loc.coords.latitude, lng: loc.coords.longitude, speed: loc.coords.speed ?? undefined, heading: loc.coords.heading ?? undefined })
+            // Cache the last valid heading so we can keep rotating the map
+            // when GPS returns null (stationary, low speed, brief signal loss).
+            const rawHeading = loc.coords.heading
+            const validHeading = (rawHeading != null && rawHeading >= 0) ? rawHeading : null
+            if (validHeading != null) lastValidHeadingRef.current = validHeading
+            const heading = validHeading ?? lastValidHeadingRef.current ?? undefined
+            setCurrentLoc({ lat: loc.coords.latitude, lng: loc.coords.longitude, speed: loc.coords.speed ?? undefined, heading })
           },
         )
       }
@@ -1168,11 +1241,26 @@ export default function NavigateScreen() {
       startWatch()
       loadRecent().then(setRecentDests)
       syncUserFuel()
+
+      // When the app returns to foreground after being minimised, sync the
+      // latest position captured by the background task (if newer than what
+      // we already have in state).
+      const appStateSub = AppState.addEventListener('change', (state) => {
+        if (state !== 'active' || !_bgNavLoc) return
+        setCurrentLoc(prev => {
+          if (!prev) return { lat: _bgNavLoc!.lat, lng: _bgNavLoc!.lng, speed: _bgNavLoc!.speed, heading: _bgNavLoc!.heading }
+          // Only update if bg fix is at least 5 m away (avoids stale-fix flicker)
+          const dist = haversine(prev.lat, prev.lng, _bgNavLoc!.lat, _bgNavLoc!.lng)
+          return dist > 5 ? { lat: _bgNavLoc!.lat, lng: _bgNavLoc!.lng, speed: _bgNavLoc!.speed, heading: _bgNavLoc!.heading } : prev
+        })
+      })
+
       return () => {
         active = false
         locWatchRef.current?.remove()
         locWatchRef.current = null
         if (searchTimer.current) clearTimeout(searchTimer.current)
+        appStateSub.remove()
       }
     }, [updateUser]),
   )
@@ -1185,7 +1273,7 @@ export default function NavigateScreen() {
       setLoadingSugg(true)
       try {
         const p = new URLSearchParams({ format: 'json', q: query, limit: '5', 'accept-language': 'pt-BR', countrycodes: 'br' })
-        const r = await fetch(`https://nominatim.openstreetmap.org/search?${p}`, { headers: { 'User-Agent': 'MotoTrack/1.0' } })
+        const r = await fetchWithRetry(`https://nominatim.openstreetmap.org/search?${p}`, { headers: { 'User-Agent': 'MotoTrack/1.0 (dev.mototrack.app)' } })
         const data = (await r.json()) as NominatimResult[]
         setSuggestions(data.map(d => ({ id: String(d.place_id), name: d.display_name.split(',')[0].trim(), displayName: d.display_name, lat: parseFloat(d.lat), lng: parseFloat(d.lon) })))
       } catch { setSuggestions([]) }
@@ -1213,9 +1301,11 @@ export default function NavigateScreen() {
     } else { offCountRef.current = 0 }
 
     let idx = stepIdxRef.current
+    const currentSpeedKmh = pos.speed != null ? pos.speed * 3.6 : 0
+    const advanceM = stepAdvanceM(currentSpeedKmh)
     while (idx < r.steps.length - 1) {
       const [nLng, nLat] = r.steps[idx + 1].maneuver.location
-      if (haversine(pos.lat, pos.lng, nLat, nLng) < STEP_ADVANCE_M) idx++
+      if (haversine(pos.lat, pos.lng, nLat, nLng) < advanceM) idx++
       else break
     }
     if (idx !== stepIdxRef.current) { stepIdxRef.current = idx; setCurrentStepIdx(idx) }
@@ -1494,7 +1584,15 @@ export default function NavigateScreen() {
           setTollsLoaded(true)
         }
       })()
-    } catch {}
+    } catch (e) {
+      // Recalc failed — warn the user so they know to expect a stale route.
+      const msg = e instanceof Error ? e.message : 'Verifique sua conexão.'
+      if (Platform.OS === 'android') {
+        ToastAndroid.show(`Recalculando rota falhou: ${msg}`, ToastAndroid.LONG)
+      } else {
+        Alert.alert('Rota desatualizada', `Não foi possível recalcular: ${msg}`)
+      }
+    }
     recalcRef.current = false
   }
 
@@ -1519,6 +1617,11 @@ export default function NavigateScreen() {
       SecureStore.deleteItemAsync(tollPersistKeyRef.current).catch(() => {})
       tollPersistKeyRef.current = null
     }
+    // Stop background GPS — no longer needed after arrival
+    void Location.hasStartedLocationUpdatesAsync(BG_NAV_TASK)
+      .then(running => { if (running) return Location.stopLocationUpdatesAsync(BG_NAV_TASK) })
+      .catch(() => {})
+    _bgNavLoc = null
     setNavState('finished')
   }
 
@@ -1532,6 +1635,29 @@ export default function NavigateScreen() {
     setFollowMap(true); startTimeRef.current = Date.now(); setNavState('navigating')
     inject('setNavMode(true)')
     if (currentLoc) inject(`follow(${currentLoc.lat},${currentLoc.lng},${currentLoc.heading ?? 'null'})`)
+    // Start background location task so GPS keeps running when app is minimised
+    void (async () => {
+      try {
+        const bgGranted = await Location.getBackgroundPermissionsAsync()
+          .then(r => r.status === 'granted')
+          .catch(() => false)
+        if (bgGranted) {
+          const running = await Location.hasStartedLocationUpdatesAsync(BG_NAV_TASK).catch(() => false)
+          if (!running) {
+            await Location.startLocationUpdatesAsync(BG_NAV_TASK, {
+              accuracy: Location.Accuracy.BestForNavigation,
+              timeInterval: 3000,
+              distanceInterval: 10,
+              foregroundService: {
+                notificationTitle: 'MotoTrack — navegando',
+                notificationBody: 'Rastreando sua posição em segundo plano.',
+                notificationColor: '#1A73E8',
+              },
+            })
+          }
+        }
+      } catch {}
+    })()
     // Reset dynamic fuel tracking for a fresh navigation session
     speedSamplesRef.current = []; prevLocDynRef.current = null
     distTraveledRef.current = 0; factorHistoryRef.current = []; lastDynCalcRef.current = 0
