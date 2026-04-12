@@ -145,7 +145,7 @@ npm start               # abre o Expo Dev Server
 
 ## Banco de Dados
 
-### Subir o PostgreSQL
+### Subir o SQL Server
 ```bash
 docker compose up -d
 ```
