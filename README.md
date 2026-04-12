@@ -6,7 +6,7 @@ Aplicativo para gerenciamento de motocicletas e histórico de manutenções.
 
 - **`/mobile`** — React Native com Expo (app mobile)
 - **`/server`** — Node.js + Express + TypeScript (API REST)
-- **`docker-compose.yml`** — PostgreSQL via Docker
+- **`docker-compose.yml`** — SQL Server via Docker
 
 ---
 
@@ -14,7 +14,7 @@ Aplicativo para gerenciamento de motocicletas e histórico de manutenções.
 
 ### Stack
 - Node.js + Express + TypeScript
-- Prisma ORM + PostgreSQL
+- Prisma ORM + SQL Server
 - Zod para validação de entrada
 - `bcryptjs` para hash de senhas
 - `jsonwebtoken` para JWT (access 15min + refresh 7d)
