@@ -105,7 +105,7 @@ interface OsrmStep {
   name: string
   distance: number
   duration: number
-  _instruction?: string  // pre-built instruction (Valhalla already returns Portuguese)
+  _instruction?: string  // pre-built instruction from Google Maps html_instructions
 }
 
 interface RouteData {
@@ -113,8 +113,8 @@ interface RouteData {
   durationS: number
   coords: [number, number][]
   steps: OsrmStep[]
-  tollPositions: [number, number][]  // [lng, lat] of toll booths extracted from Valhalla maneuvers
-  hasToll: boolean                   // true when Valhalla flagged this route as having tolls
+  tollPositions: [number, number][]  // [lng, lat] of toll booths (from Overpass fallback)
+  hasToll: boolean                   // true when Google Maps warnings include toll info
 }
 
 interface RecentDest {
@@ -251,8 +251,10 @@ async function saveRecent(dest: RecentDest): Promise<void> {
 // ─── Routing helpers ────────────────────────────────────────────────────────────
 
 
-/** Decode Valhalla's precision-6 encoded polyline → [lng, lat][] (GeoJSON order) */
-function decodePolyline6(encoded: string): [number, number][] {
+const GMAPS_API_KEY = process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY ?? ''
+
+/** Decode Google Maps precision-5 encoded polyline → [lng, lat][] (GeoJSON order) */
+function decodePolyline5(encoded: string): [number, number][] {
   const coords: [number, number][] = []
   let index = 0; let lat = 0; let lng = 0
   while (index < encoded.length) {
@@ -262,50 +264,57 @@ function decodePolyline6(encoded: string): [number, number][] {
     shift = 0; result = 0
     do { b = encoded.charCodeAt(index++) - 63; result |= (b & 0x1f) << shift; shift += 5 } while (b >= 0x20)
     lng += (result & 1) ? ~(result >> 1) : (result >> 1)
-    coords.push([lng / 1e6, lat / 1e6]) // Valhalla encodes [lat,lng]; swap to [lng,lat]
+    coords.push([lng / 1e5, lat / 1e5]) // Google encodes [lat,lng]; swap to [lng,lat]
   }
   return coords
 }
 
-/** Map Valhalla maneuver type integer → OSRM-compatible type + modifier */
-function valhallaManeuverType(type: number): { type: string; modifier?: string } {
-  switch (type) {
-    case 1: case 2: case 3: return { type: 'depart' }
-    case 4: case 5: case 6: return { type: 'arrive' }
-    case 7: case 8:          return { type: 'depart' }
-    case 9:  return { type: 'turn', modifier: 'slight right' }
-    case 10: return { type: 'turn', modifier: 'right' }
-    case 11: return { type: 'turn', modifier: 'sharp right' }
-    case 12: case 13: return { type: 'turn', modifier: 'uturn' }
-    case 14: return { type: 'turn', modifier: 'sharp left' }
-    case 15: return { type: 'turn', modifier: 'left' }
-    case 16: return { type: 'turn', modifier: 'slight left' }
-    case 25: return { type: 'merge' }
-    case 26: case 27: return { type: 'roundabout' }
-    default: return { type: 'turn' }
+/** Map Google Maps maneuver string → OSRM-compatible type + modifier */
+function googleManeuverType(maneuver?: string): { type: string; modifier?: string } {
+  switch (maneuver) {
+    case 'turn-left':         return { type: 'turn', modifier: 'left' }
+    case 'turn-right':        return { type: 'turn', modifier: 'right' }
+    case 'turn-slight-left':  return { type: 'turn', modifier: 'slight left' }
+    case 'turn-slight-right': return { type: 'turn', modifier: 'slight right' }
+    case 'turn-sharp-left':   return { type: 'turn', modifier: 'sharp left' }
+    case 'turn-sharp-right':  return { type: 'turn', modifier: 'sharp right' }
+    case 'uturn-left':        return { type: 'turn', modifier: 'uturn' }
+    case 'uturn-right':       return { type: 'turn', modifier: 'uturn' }
+    case 'roundabout-left':   return { type: 'roundabout', modifier: 'left' }
+    case 'roundabout-right':  return { type: 'roundabout', modifier: 'right' }
+    case 'ramp-left':         return { type: 'on ramp', modifier: 'left' }
+    case 'ramp-right':        return { type: 'on ramp', modifier: 'right' }
+    case 'fork-left':         return { type: 'fork', modifier: 'left' }
+    case 'fork-right':        return { type: 'fork', modifier: 'right' }
+    case 'merge':             return { type: 'merge' }
+    case 'keep-left':         return { type: 'fork', modifier: 'slight left' }
+    case 'keep-right':        return { type: 'fork', modifier: 'slight right' }
+    case 'straight':          return { type: 'new name', modifier: 'straight' }
+    default:                  return { type: 'turn' }
   }
 }
 
-interface ValhallaManeuver {
-  type: number; instruction: string; street_names?: string[]
-  time: number; length: number; begin_shape_index: number
-  toll_booth?: boolean; verbal_pre_transition_instruction?: string
+interface GoogleStep {
+  distance: { value: number }
+  duration: { value: number }
+  start_location: { lat: number; lng: number }
+  html_instructions: string
+  maneuver?: string
+  polyline: { points: string }
 }
-interface ValhallaResponse {
-  trip: {
-    summary: { time: number; length: number; has_toll?: boolean }
-    legs: Array<{
-      shape: string
-      maneuvers: ValhallaManeuver[]
-      summary?: { has_toll?: boolean }
-    }>
-  }
-  alternates?: Array<{
-    trip: {
-      summary: { time: number; length: number; has_toll?: boolean }
-      legs: Array<{ shape: string; maneuvers: ValhallaManeuver[]; summary?: { has_toll?: boolean } }>
-    }
-  }>
+interface GoogleLeg {
+  distance: { value: number }
+  duration: { value: number }
+  steps: GoogleStep[]
+}
+interface GoogleRoute {
+  overview_polyline: { points: string }
+  legs: GoogleLeg[]
+  warnings: string[]
+}
+interface GoogleDirectionsResponse {
+  status: string
+  routes: GoogleRoute[]
 }
 
 // ─── Rotas Alternativas ─────────────────────────────────────────────────────────
@@ -351,116 +360,73 @@ function trafficStatus(avgSpeedKmh: number): { label: string; color: string } {
   return                        { label: 'Pesado', color: '#EA4335' }
 }
 
-/** Monta costing_options por perfil de rota.
- *
- * fast     → mais rápida: prefere rodovias e aceita pedágios.
- * notoll   → sem pedágio: penaliza pedágios ao máximo, ainda aceita rodovias.
- * balanced → evita rodovias: usa vias secundárias/locais, ignora pedágios.
- *            Força um caminho geometricamente diferente do "fast".
- *
- * IMPORTANTE: não usar shortest:true — não suportado por motorcycle no Valhalla público.
- */
-function buildCostingOptions(
-  costing: string,
-  vehicleType: 'MOTORCYCLE' | 'CAR',
-  profile: RouteProfile,
-) {
-  const topSpeed = vehicleType === 'MOTORCYCLE' ? 120 : 130
-  if (profile === 'fast') {
-    // Prioriza tempo: usa rodovias e pedágios livremente
-    return { [costing]: { use_highways: 1.0, use_tolls: 1.0, use_ferry: 0.2, top_speed: topSpeed } }
-  }
-  if (profile === 'notoll') {
-    // Evita pedágios completamente, ainda usa rodovias quando não têm pedágio
-    return { [costing]: { use_highways: 0.8, use_tolls: 0.0, use_ferry: 0.1, top_speed: topSpeed } }
-  }
-  // balanced → evita rodovias (use_highways: 0.0) para forçar vias secundárias
-  // Geometricamente diferente mesmo que um pouco mais lento
-  return { [costing]: { use_highways: 0.0, use_tolls: 0.5, use_ferry: 0.1, top_speed: topSpeed } }
-}
-
-/** Converte um `trip` da resposta Valhalla em RouteData. Reutilizado para main + alternates. */
-function parseValhallaTrip(trip: ValhallaResponse['trip']): RouteData {
-  const leg = trip.legs[0]
-  const coords = decodePolyline6(leg.shape)
-  const steps: OsrmStep[] = leg.maneuvers.map(m => ({
+/** Converte uma rota da resposta Google Maps em RouteData. */
+function parseGoogleRoute(route: GoogleRoute): RouteData {
+  const leg = route.legs[0]
+  const coords = decodePolyline5(route.overview_polyline.points)
+  const steps: OsrmStep[] = leg.steps.map(s => ({
     maneuver: {
-      ...valhallaManeuverType(m.type),
-      location: coords[m.begin_shape_index] ?? coords[0],
+      ...googleManeuverType(s.maneuver),
+      location: [s.start_location.lng, s.start_location.lat] as [number, number],
     },
-    name: m.street_names?.[0] ?? '',
-    distance: m.length * 1000,
-    duration: m.time,
-    _instruction: m.instruction || undefined,
+    name: s.html_instructions.match(/<b>([^<]+)<\/b>/)?.[1] ?? '',
+    distance: s.distance.value,
+    duration: s.duration.value,
+    _instruction: s.html_instructions.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(),
   }))
-  const tollManeuvers = leg.maneuvers.filter(m => m.type === 22 || m.toll_booth === true)
-  const tollPositions: [number, number][] = tollManeuvers
-    .map(m => coords[m.begin_shape_index] ?? coords[0])
-    .filter(Boolean)
-  const hasToll = trip.summary.has_toll === true
-    || leg.summary?.has_toll === true
-    || tollManeuvers.length > 0
+  const hasToll = route.warnings.some(w => w.toLowerCase().includes('toll'))
   return {
-    distanceM: trip.summary.length * 1000,
-    durationS: trip.summary.time,
+    distanceM: leg.distance.value,
+    durationS: leg.duration.value,
     coords,
     steps,
-    tollPositions,
+    tollPositions: [], // Google não fornece posições exatas de pedágio; Overpass cobre isso
     hasToll,
   }
 }
 
 /**
- * Fetch route from Valhalla. When numAlternates > 0, asks Valhalla for
- * additional diversified paths and returns them all (main + alternates).
+ * Fetch route from Google Maps Directions API.
+ * profile: fast = rota mais rápida | notoll = evita pedágios | balanced = evita rodovias
  */
-async function fetchValhallaRoute(
+async function fetchGoogleRoute(
   fromLng: number, fromLat: number,
   toLng: number,   toLat: number,
   signal: AbortSignal,
-  vehicleType: 'MOTORCYCLE' | 'CAR' = 'MOTORCYCLE',
   profile: RouteProfile = 'fast',
-  numAlternates = 0,
+  withAlternatives = false,
 ): Promise<RouteData[]> {
-  const costing = vehicleType === 'MOTORCYCLE' ? 'motorcycle' : 'auto'
-  const body = JSON.stringify({
-    locations: [{ lon: fromLng, lat: fromLat }, { lon: toLng, lat: toLat }],
-    costing,
-    costing_options: buildCostingOptions(costing, vehicleType, profile),
-    directions_options: { language: 'pt-BR' },
-    ...(numAlternates > 0 ? { alternates: numAlternates } : {}),
+  const avoid = profile === 'notoll' ? 'tolls' : profile === 'balanced' ? 'highways' : ''
+  const params = new URLSearchParams({
+    origin: `${fromLat},${fromLng}`,
+    destination: `${toLat},${toLng}`,
+    key: GMAPS_API_KEY,
+    language: 'pt-BR',
+    ...(withAlternatives ? { alternatives: 'true' } : {}),
+    ...(avoid ? { avoid } : {}),
   })
-  console.log('[Valhalla] POST /route | profile:', profile, '| alternates:', numAlternates)
+  const url = `https://maps.googleapis.com/maps/api/directions/json?${params}`
+  console.log('[Google Maps] GET /directions | profile:', profile, '| alternatives:', withAlternatives)
   let r: Response
   try {
-    r = await fetchWithRetry('https://valhalla1.openstreetmap.de/route', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'MotoTrack/1.0 (dev.mototrack.app)' },
-      body,
-      signal,
-    })
+    r = await fetchWithRetry(url, { signal })
   } catch (fetchErr) {
-    console.log('[Valhalla] fetch error:', fetchErr instanceof Error ? fetchErr.message : fetchErr)
+    console.log('[Google Maps] fetch error:', fetchErr instanceof Error ? fetchErr.message : fetchErr)
     throw fetchErr
   }
-  console.log('[Valhalla] HTTP status:', r.status)
-  if (!r.ok) throw new Error(`Valhalla HTTP ${r.status}`)
-  const data = (await r.json()) as ValhallaResponse
-  const main = parseValhallaTrip(data.trip)
-  console.log('[Valhalla] main — dist:', (main.distanceM/1000).toFixed(1), 'km, dur:', Math.round(main.durationS/60), 'min')
-  const all: RouteData[] = [main]
-  if (data.alternates) {
-    for (const alt of data.alternates) {
-      const rd = parseValhallaTrip(alt.trip)
-      console.log('[Valhalla] alt —  dist:', (rd.distanceM/1000).toFixed(1), 'km, dur:', Math.round(rd.durationS/60), 'min')
-      all.push(rd)
-    }
-  }
-  return all
+  console.log('[Google Maps] HTTP status:', r.status)
+  if (!r.ok) throw new Error(`Google Maps HTTP ${r.status}`)
+  const data = (await r.json()) as GoogleDirectionsResponse
+  if (data.status !== 'OK') throw new Error(`Google Maps API: ${data.status}`)
+  return data.routes.map(route => {
+    const rd = parseGoogleRoute(route)
+    console.log('[Google Maps] route — dist:', (rd.distanceM/1000).toFixed(1), 'km, dur:', Math.round(rd.durationS/60), 'min')
+    return rd
+  })
 }
 
 /**
- * Fetch a single route via Valhalla (used by recalcRoute during navigation).
+ * Fetch a single route via Google Maps (used by recalcRoute during navigation).
  * Total timeout: 30 seconds.
  */
 async function fetchRoute(
@@ -472,7 +438,7 @@ async function fetchRoute(
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), 30000)
   try {
-    const routes = await fetchValhallaRoute(fromLng, fromLat, toLng, toLat, ctrl.signal, vehicleType, profile, 0)
+    const routes = await fetchGoogleRoute(fromLng, fromLat, toLng, toLat, ctrl.signal, profile, false)
     return routes[0]
   } catch (e) {
     if (ctrl.signal.aborted) throw new Error('Tempo esgotado (30s). Verifique sua conexão e tente novamente.')
@@ -483,67 +449,49 @@ async function fetchRoute(
 }
 
 /**
- * Busca até 3 rotas via Valhalla com alternates:2 em um único request.
- * O Valhalla retorna a rota principal + até 2 alternativas geometricamente diferentes.
- * Nenhum dedup — exibe tudo que o Valhalla devolver, ordenado por duração.
+ * Busca até 3 rotas via Google Maps: rápida (com alternativas), sem pedágio e balanceada.
+ * Deduplica rotas muito similares e ordena por duração.
  */
 async function fetchAllRoutes(
   fromLng: number, fromLat: number,
   toLng: number,   toLat: number,
   vehicleType: 'MOTORCYCLE' | 'CAR',
 ): Promise<AlternateRoute[]> {
-  const costing  = vehicleType === 'MOTORCYCLE' ? 'motorcycle' : 'auto'
-  const topSpeed = vehicleType === 'MOTORCYCLE' ? 120 : 130
-
-  const body = JSON.stringify({
-    locations: [
-      { lon: fromLng, lat: fromLat },
-      { lon: toLng,   lat: toLat   },
-    ],
-    costing,
-    costing_options: {
-      [costing]: { use_highways: 1.0, use_tolls: 1.0, top_speed: topSpeed },
-    },
-    alternates: 2,
-    units: 'kilometers',
-    language: 'pt-BR',
-  })
-
   const ctrl  = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), 35000)
-  let data: ValhallaResponse
+  const rawRoutes: RouteData[] = []
   try {
-    console.log('[Valhalla] POST /route — alternates:2, costing:', costing)
-    const r = await fetchWithRetry('https://valhalla1.openstreetmap.de/route', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'MotoTrack/1.0 (dev.mototrack.app)' },
-      body,
-      signal: ctrl.signal,
-    })
-    console.log('[Valhalla] HTTP status:', r.status)
-    if (!r.ok) throw new Error(`Valhalla HTTP ${r.status}`)
-    data = await r.json() as ValhallaResponse
-  } catch (e) {
-    if (ctrl.signal.aborted) throw new Error('Tempo esgotado (35s). Verifique sua conexão.')
-    throw e
+    console.log('[Google Maps] buscando 3 perfis de rota')
+    const [fastResult, notollResult, balancedResult] = await Promise.allSettled([
+      fetchGoogleRoute(fromLng, fromLat, toLng, toLat, ctrl.signal, 'fast', true),
+      fetchGoogleRoute(fromLng, fromLat, toLng, toLat, ctrl.signal, 'notoll', false),
+      fetchGoogleRoute(fromLng, fromLat, toLng, toLat, ctrl.signal, 'balanced', false),
+    ])
+    if (fastResult.status     === 'fulfilled') rawRoutes.push(...fastResult.value)
+    if (notollResult.status   === 'fulfilled') rawRoutes.push(notollResult.value[0])
+    if (balancedResult.status === 'fulfilled') rawRoutes.push(balancedResult.value[0])
   } finally {
     clearTimeout(timer)
   }
 
-  // Coleta main trip + alternates (já vêm prontos do Valhalla)
-  const rawRoutes: RouteData[] = [parseValhallaTrip(data.trip)]
-  if (data.alternates) {
-    for (const alt of data.alternates) {
-      rawRoutes.push(parseValhallaTrip(alt.trip))
-    }
+  if (rawRoutes.length === 0) throw new Error('Nenhuma rota encontrada. Verifique sua conexão.')
+
+  // Dedup: remove rotas com distância e duração muito similares (< 5% de diferença)
+  const deduped: RouteData[] = []
+  for (const rd of rawRoutes) {
+    const isDup = deduped.some(d =>
+      Math.abs(d.distanceM - rd.distanceM) / rd.distanceM < 0.05 &&
+      Math.abs(d.durationS - rd.durationS) / rd.durationS < 0.05
+    )
+    if (!isDup) deduped.push(rd)
   }
-  console.log('[Valhalla] rotas recebidas:', rawRoutes.length, '(main + alternates)')
 
   // Ordena por duração — mais rápida sempre em primeiro
-  rawRoutes.sort((a, b) => a.durationS - b.durationS)
+  deduped.sort((a, b) => a.durationS - b.durationS)
+  console.log('[Google Maps] rotas recebidas:', deduped.length)
 
   // Rotulagem automática baseada no hasToll de cada rota
-  return rawRoutes.map((rd, i) => {
+  return deduped.map((rd, i) => {
     const isFirst = i === 0
     const noToll  = !rd.hasToll
     const label      = isFirst ? 'Rápida'      : (noToll ? 'Sem Pedágio' : 'Alternativa')
@@ -579,7 +527,7 @@ async function fetchRadars(coords: [number, number][]): Promise<RadarPoint[]> {
   const MAX_PTS = 120
   const step = Math.max(1, Math.floor(coords.length / MAX_PTS))
   const pts = coords.filter((_, i) => i % step === 0)
-  // Overpass around: lat,lng pairs (Valhalla coords are [lng, lat] → swap)
+  // Overpass around: lat,lng pairs (coords are [lng, lat] → swap)
   const polyStr = pts.map(([lng, lat]) => `${lat.toFixed(6)},${lng.toFixed(6)}`).join(',')
   const query = `[out:json][timeout:30];node["highway"="speed_camera"](around:50,${polyStr});out body;`
   const ctrl = new AbortController()
@@ -658,7 +606,7 @@ async function fetchTollsFromDB(
 
 /**
  * Builds TollPoint objects from OSM tags. Shared between Overpass results
- * and synthetic entries created from Valhalla toll maneuver positions.
+ * and synthetic entries created from Overpass toll positions.
  */
 function buildTollPoint(
   id: number,
@@ -693,14 +641,14 @@ function buildTollPoint(
 
 /**
  * Fetches toll booths via Overpass (primary source: OSM tags, 300 m buffer).
- * If Overpass returns nothing but Valhalla provided known toll positions,
+ * If Overpass returns nothing, falls back to known toll positions.
  * falls back to synthetic TollPoints from those positions with estimated prices.
  * Returns [] only when neither source yields data.
  */
 async function fetchTolls(
   coords: [number, number][],
   vehicleType: 'MOTORCYCLE' | 'CAR' = 'CAR',
-  knownTollPositions: [number, number][] = [],  // [lng, lat] from Valhalla toll maneuvers
+  knownTollPositions: [number, number][] = [],  // [lng, lat] known toll positions
 ): Promise<TollPoint[]> {
   const defaultPrice = TOLL_PRICE_DEFAULTS[vehicleType] ?? 12.50
   const MAX_PTS = 120
@@ -732,9 +680,9 @@ async function fetchTolls(
     clearTimeout(timer)
   }
 
-  // Overpass returned nothing — fall back to positions flagged by Valhalla
+  // Overpass returned nothing — use known toll positions as fallback
   if (knownTollPositions.length > 0) {
-    console.log('[Tolls] Using', knownTollPositions.length, 'Valhalla toll position(s) as fallback')
+    console.log('[Tolls] Using', knownTollPositions.length, 'known toll position(s) as fallback')
     return knownTollPositions.map(([lng, lat], idx) =>
       buildTollPoint(
         -(idx + 1),  // negative id distinguishes synthetic entries from OSM ids
@@ -1715,7 +1663,7 @@ export default function NavigateScreen() {
         hasEstimatedTollPriceRef.current = false
         console.log('[Tolls] server found', tolls.length, 'booth(s) | tollCost R$', data.tollCost, '| fuelCost R$', data.fuelCost)
       } catch (err) {
-        // Fallback: Overpass + Valhalla (e.g. server offline or route outside DB coverage)
+        // Fallback: Overpass (e.g. server offline or route outside DB coverage)
         console.log('[Tolls] route-cost failed, fallback to Overpass:', err instanceof Error ? err.message : err)
         const tolls = await fetchTolls(routeCoords, vehicleType, route.tollPositions)
         tollsRef.current = tolls
